@@ -44,7 +44,11 @@ if [ -z "$SU_BIN" ]; then
 fi
 
 run_su() {
+    local rc
     "$SU_BIN" -c "$1"
+    rc=$?
+    stty onlcr 2>/dev/null || true
+    return $rc
 }
 
 if [ "$MODE" = "stop" ]; then
@@ -102,12 +106,17 @@ is_adbd_ok() {
 
 get_tailscale_ip() {
     local ip=""
+    local ts_bin="/data/local/tmp/tailscale_bin/tailscale"
     ip="$(ip -4 addr show 2>/dev/null | awk '/inet 100\./{split($2,a,"/"); print a[1]; exit}')"
     if [ -z "$ip" ]; then
         ip="$(run_su "ip -4 addr show 2>/dev/null | awk '/inet 100\\./{split(\$2,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '\r\n')"
     fi
-    if [ -z "$ip" ] && command -v tailscale >/dev/null 2>&1; then
-        ip="$(run_su "tailscale --socket=/data/local/tmp/tailscaled.sock ip -4 2>/dev/null | head -n 1" 2>/dev/null | tr -d '\r\n')"
+    if [ -z "$ip" ]; then
+        if [ -x "$ts_bin" ]; then
+            ip="$(run_su "$ts_bin --socket=/data/local/tmp/tailscaled.sock ip -4 2>/dev/null | head -n 1" 2>/dev/null | tr -d '\r\n')"
+        elif command -v tailscale >/dev/null 2>&1; then
+            ip="$(run_su "tailscale --socket=/data/local/tmp/tailscaled.sock ip -4 2>/dev/null | head -n 1" 2>/dev/null | tr -d '\r\n')"
+        fi
     fi
     echo "$ip"
 }
@@ -131,26 +140,60 @@ else
     fi
 fi
 
-# 4. Neu co --tskey -> Cai & bat Tailscale Zero-Touch (chay ngam vinh vien bang Root)
+# 4. Neu co --tskey -> Tai binary tinh chinh chu Tailscale & bat Zero-Touch (vinh vien 24/7)
 if [ "$MODE" = "ts" ] || [ -n "$TS_KEY" ]; then
     if [ -z "$TS_KEY" ]; then
         echo "[LOI] Thieu Auth Key! Dung: bash ~/adb_root.sh --tskey tskey-auth-XXXX"
         exit 1
     fi
 
-    if ! command -v tailscaled >/dev/null 2>&1 || ! command -v tailscale >/dev/null 2>&1; then
-        echo "[*] Dang cai Tailscale CLI cho Termux (chi cai 1 lan)..."
-        ensure_fast_apt
-        DEBIAN_FRONTEND=noninteractive apt install -y -o Dpkg::Options::="--force-confold" root-repo >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt update -y >/dev/null 2>&1 || true
-        DEBIAN_FRONTEND=noninteractive apt install -y -o Dpkg::Options::="--force-confold" tailscale
-    fi
+    TS_DIR="/data/local/tmp/tailscale_bin"
+    TSD_BIN="$TS_DIR/tailscaled"
+    TS_BIN="$TS_DIR/tailscale"
 
-    TSD_BIN="$(command -v tailscaled 2>/dev/null || true)"
-    TS_BIN="$(command -v tailscale 2>/dev/null || true)"
-    if [ -z "$TSD_BIN" ] || [ -z "$TS_BIN" ]; then
-        echo "[LOI] Khong cai duoc tailscale tren Termux."
-        exit 1
+    if ! run_su "[ -x '$TSD_BIN' ] && [ -x '$TS_BIN' ]"; then
+        UNAME_M="$(uname -m 2>/dev/null || echo aarch64)"
+        case "$UNAME_M" in
+            aarch64|arm64)   TS_ARCH="arm64" ;;
+            armv7*|armv8l|arm) TS_ARCH="arm" ;;
+            x86_64|amd64)    TS_ARCH="amd64" ;;
+            i*86)            TS_ARCH="386" ;;
+            *)               TS_ARCH="arm64" ;;
+        esac
+
+        echo "[*] Dang tai binary Tailscale chinh chu ($TS_ARCH - khong can apt/pkg)..."
+        TB_NAME="$(curl -fsSL "https://pkgs.tailscale.com/stable/?mode=json" 2>/dev/null | grep -o "tailscale_[0-9.]*_${TS_ARCH}\.tgz" | head -n 1)"
+        [ -n "$TB_NAME" ] || TB_NAME="tailscale_1.106.6_${TS_ARCH}.tgz"
+        TS_URL="https://pkgs.tailscale.com/stable/${TB_NAME}"
+        TMP_TGZ="${TMPDIR:-$HOME}/ts_pkg.tgz"
+        TMP_EXT="${TMPDIR:-$HOME}/ts_ext"
+
+        rm -rf "$TMP_TGZ" "$TMP_EXT"
+        mkdir -p "$TMP_EXT"
+        if ! curl -fL --progress-bar "$TS_URL" -o "$TMP_TGZ"; then
+            echo "[LOI] Khong tai duoc $TS_URL"
+            exit 1
+        fi
+        tar -xzf "$TMP_TGZ" -C "$TMP_EXT" || {
+            echo "[LOI] Khong giai nen duoc $TMP_TGZ"
+            exit 1
+        }
+
+        SRC_TSD="$(find "$TMP_EXT" -type f -name tailscaled | head -n 1)"
+        SRC_TS="$(find "$TMP_EXT" -type f -name tailscale | head -n 1)"
+        if [ -z "$SRC_TSD" ] || [ -z "$SRC_TS" ]; then
+            echo "[LOI] Khong tim thay binary tailscale/tailscaled sau khi giai nen."
+            exit 1
+        fi
+
+        run_su "
+            mkdir -p '$TS_DIR'
+            cp '$SRC_TSD' '$TSD_BIN'
+            cp '$SRC_TS' '$TS_BIN'
+            chmod 755 '$TSD_BIN' '$TS_BIN'
+        "
+        rm -rf "$TMP_TGZ" "$TMP_EXT"
+        echo "[OK] Da cai xong Tailscale static binary vao $TS_DIR!"
     fi
 
     if [ -z "$TS_HOST" ]; then
@@ -170,22 +213,28 @@ if [ "$MODE" = "ts" ] || [ -n "$TS_KEY" ]; then
         mkdir -p /dev/net 2>/dev/null || true
         [ -e /dev/net/tun ] || mknod /dev/net/tun c 10 200 2>/dev/null || true
         chmod 666 /dev/net/tun 2>/dev/null || true
-        nohup $TSD_BIN --state=$TS_STATE --socket=$TS_SOCK --tun=tailscale0 > $TS_LOG 2>&1 &
+        nohup '$TSD_BIN' --state='$TS_STATE' --socket='$TS_SOCK' --tun=tailscale0 > '$TS_LOG' 2>&1 &
     "
-    sleep 2
+    sleep 2.5
 
     if ! run_su "pidof tailscaled || pgrep -x tailscaled" >/dev/null 2>&1; then
         echo "[!] Kernel khong ho tro /dev/net/tun -> chuyen sang userspace-networking..."
-        run_su "nohup $TSD_BIN --state=$TS_STATE --socket=$TS_SOCK --tun=userspace-networking > $TS_LOG 2>&1 &"
-        sleep 2
+        run_su "nohup '$TSD_BIN' --state='$TS_STATE' --socket='$TS_SOCK' --tun=userspace-networking > '$TS_LOG' 2>&1 &"
+        sleep 2.5
     fi
 
     echo "[*] Dang dang nhap tu dong bang Auth Key..."
-    run_su "$TS_BIN --socket=$TS_SOCK up --authkey='$TS_KEY' --hostname='$TS_HOST' --accept-dns=false" || {
-        echo "[LOI] Dang nhap Tailscale that bai! Kiem tra lai Auth Key (con han & da bat Reusable)."
-        run_su "tail -n 15 $TS_LOG" 2>/dev/null || true
+    run_su "'$TS_BIN' --socket='$TS_SOCK' up --authkey='$TS_KEY' --hostname='$TS_HOST' --accept-dns=false" || {
+        echo "[LOI] Dang nhap Tailscale that bai! Log:"
+        run_su "tail -n 15 '$TS_LOG'" 2>/dev/null || true
         exit 1
     }
+
+    # Fix Android policy routing de goi tin 100.64.0.0/10 luon di qua tailscale0
+    run_su "
+        ip rule list 2>/dev/null | grep -q 'to 100.64.0.0/10' || ip rule add to 100.64.0.0/10 lookup main pref 5000 2>/dev/null || true
+        ip rule list 2>/dev/null | grep -q 'from 100.64.0.0/10' || ip rule add from 100.64.0.0/10 lookup main pref 5001 2>/dev/null || true
+    "
     sleep 1
     MODE="lan"
 fi
