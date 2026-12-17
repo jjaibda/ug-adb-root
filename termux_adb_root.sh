@@ -45,9 +45,9 @@ fi
 
 run_su() {
     local rc
-    "$SU_BIN" -c "$1"
+    "$SU_BIN" -c "$1" </dev/null
     rc=$?
-    stty onlcr 2>/dev/null || true
+    stty sane opost onlcr 2>/dev/null || true
     return $rc
 }
 
