@@ -125,10 +125,23 @@ trap cleanup INT TERM
 start_watchdog
 
 if [ "$MODE" = "lan" ]; then
-    IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
+    TS_IP="$(ip -4 addr show 2>/dev/null | awk '/inet 100\./{split($2,a,"/"); print a[1]; exit}')"
+    if [ -z "$TS_IP" ]; then
+        TS_IP="$(run_su "ip -4 addr show 2>/dev/null | awk '/inet 100\\./{split(\$2,a,\"/\"); print a[1]; exit}'" 2>/dev/null | tr -d '\r\n')"
+    fi
+    LAN_IP="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}')"
     echo "========================================================"
     echo "  ADB ROOT (CHE DO LAN / TAILSCALE) DA SAN SANG"
-    echo "  PC chay: adb connect ${IP:-IP_MAY}:$PORT"
+    if [ -n "$TS_IP" ]; then
+        echo "  [TAILSCALE - VINH VIEN] PC chay:"
+        echo "      adb connect $TS_IP:$PORT"
+    else
+        echo "  [!] CHUA THAY TAILSCALE (100.x.x.x) TREN MAY NAY!"
+        echo "  IP noi bo hien tai: ${LAN_IP:-KHONG_CO}:$PORT"
+        echo "  -> Neu dung UGPhone, IP noi bo KHONG noi duoc qua PC."
+        echo "  -> Hay bat app Tailscale tren ca UGPhone & PC,"
+        echo "     HOAC chay bo co '--lan' de dung tunnel xuyen NAT!"
+    fi
     echo "========================================================"
     wait "$WATCHDOG_PID"
     exit 0
